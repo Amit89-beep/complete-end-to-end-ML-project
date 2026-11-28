@@ -1,212 +1,94 @@
-# ============================================================
-# ONLINE SHOPPERS PURCHASING INTENTION
-# Complete end-to-end supervised ML project
-#
-# Dataset: UCI Online Shoppers Purchasing Intention (id=468)
-# Target: Revenue (0 = no purchase, 1 = purchase)
-#
-# Workflow:
-# 1. Load data and perform basic EDA
-# 2. Create fit / validation / test splits
-# 3. Build preprocessing pipelines
-# 4. Tune Logistic Regression with cross-validation
-# 5. Compare Logistic Regression, Random Forest and
-#    Gradient Boosting, including class-weight experiments
-# 6. Calibrate the selected model
-# 7. Select a decision threshold on validation data
-# 8. Calculate permutation feature importance
-# 9. Perform false-positive / false-negative analysis
-# 10. Evaluate once on the held-out test set
-# 11. Save and reload the model
-# ============================================================
+"""
+ONLINE SHOPPERS PURCHASING INTENTION — REVISED END-TO-END ML PROJECT
 
+Dataset: UCI Online Shoppers Purchasing Intention (ID 468)
+Target: Revenue (0 = no purchase, 1 = purchase)
 
-# =========================
-# 0. INSTALL DEPENDENCIES
-# =========================
-# Run this in your terminal if needed:
-# pip install ucimlrepo pandas numpy matplotlib scikit-learn joblib
+Install:
+    pip install ucimlrepo pandas numpy matplotlib scikit-learn joblib
 
+Run:
+    python online_shoppers_complete_project.py
 
-# =========================
-# 1. IMPORTS
-# =========================
+Notes:
+- This is an educational portfolio project, not a production-ready service.
+- The UCI dataset is session-level. "Real-time" features must be verified as
+  available at the intended prediction timestamp before deployment.
+- Calibration is included using cross-validated sigmoid calibration.
+- Threshold selection uses cross-fitted calibrated probabilities. Hyperparameter
+  selection is performed on the development set; the held-out test set remains
+  the final independent performance estimate.
+"""
+
+from __future__ import annotations
 
 import warnings
-warnings.filterwarnings("ignore", category=FutureWarning)
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
+import joblib
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-import joblib
 
 from ucimlrepo import fetch_ucirepo
 
-from sklearn.model_selection import (
-    train_test_split,
-    StratifiedKFold,
-    GridSearchCV
-)
-
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
-from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline
-
-from sklearn.dummy import DummyClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.ensemble import (
-    RandomForestClassifier,
-    GradientBoostingClassifier
-)
-
+from sklearn.base import clone
 from sklearn.calibration import CalibratedClassifierCV, calibration_curve
-
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.inspection import permutation_importance
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
-    precision_score,
-    recall_score,
-    f1_score,
-    roc_auc_score,
     average_precision_score,
     brier_score_loss,
-    confusion_matrix,
     classification_report,
+    confusion_matrix,
+    f1_score,
     precision_recall_curve,
-    roc_curve
+    precision_score,
+    recall_score,
+    roc_auc_score,
+    roc_curve,
 )
+from sklearn.model_selection import (
+    GridSearchCV,
+    StratifiedKFold,
+    cross_val_predict,
+    train_test_split,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from sklearn.inspection import permutation_importance
 
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
 RANDOM_STATE = 42
+TEST_SIZE = 0.20
+CV_SPLITS = 5
 
-
-# =========================
-# 2. LOAD DATA
-# =========================
-
-print("\n" + "=" * 60)
-print("2. LOADING DATA")
-print("=" * 60)
-
-dataset = fetch_ucirepo(id=468)
-
-X = dataset.data.features.copy()
-y = dataset.data.targets.squeeze().astype(int)
-
-print("Feature shape:", X.shape)
-print("Target shape:", y.shape)
-print("\nFirst five rows:")
-print(X.head())
-
-print("\nData types:")
-print(X.dtypes)
-
-print("\nMissing values:")
-print(X.isnull().sum())
-
-print("\nTarget counts:")
-print(y.value_counts().sort_index())
-
-print("\nTarget percentages:")
-print((y.value_counts(normalize=True).sort_index() * 100).round(2))
-
-
-# =========================
-# 3. BASIC EDA
-# =========================
-
-print("\n" + "=" * 60)
-print("3. EXPLORATORY DATA ANALYSIS")
-print("=" * 60)
-
-print("\nNumerical summary:")
-print(X.describe())
-
-print("\nTarget distribution:")
-ax = y.value_counts().sort_index().plot(kind="bar")
-ax.set_title("Purchasers vs Non-Purchasers")
-ax.set_xlabel("Revenue (0 = No, 1 = Yes)")
-ax.set_ylabel("Number of sessions")
-plt.tight_layout()
-plt.show()
-
-numeric_corr = X.select_dtypes(include=np.number).corr()
-
-print("\nNumerical feature correlations:")
-print(numeric_corr.round(2))
-
-plt.figure(figsize=(11, 8))
-plt.imshow(numeric_corr, aspect="auto")
-plt.colorbar(label="Correlation")
-plt.xticks(
-    range(len(numeric_corr.columns)),
-    numeric_corr.columns,
-    rotation=90
-)
-plt.yticks(
-    range(len(numeric_corr.columns)),
-    numeric_corr.columns
-)
-plt.title("Numerical Feature Correlation Matrix")
-plt.tight_layout()
-plt.show()
-
-
-# =========================
-# 4. TRAIN / VALIDATION / TEST SPLIT
-# =========================
+# "post_session": uses the full feature set in the dataset.
+# "real_time": excludes session-end / potentially post-session aggregates.
 #
-# 20% is held out as the final test set.
-# Of the remaining 80%:
-# - 80% is used for fitting / cross-validation
-# - 20% is used for validation and threshold selection
-#
-# Approximate overall proportions:
-# Fit = 64%, Validation = 16%, Test = 20%
-#
-# Do not use the test set to select models or thresholds.
-# =========================
+# IMPORTANT: The real_time exclusion list is a conservative starting point,
+# not proof that every remaining feature is available at a particular moment.
+PREDICTION_MODE = "post_session"  # Change to "real_time" for the restricted experiment.
 
-print("\n" + "=" * 60)
-print("4. DATA SPLITTING")
-print("=" * 60)
-
-X_dev, X_test, y_dev, y_test = train_test_split(
-    X,
-    y,
-    test_size=0.20,
-    stratify=y,
-    random_state=RANDOM_STATE
-)
-
-X_fit, X_val, y_fit, y_val = train_test_split(
-    X_dev,
-    y_dev,
-    test_size=0.20,
-    stratify=y_dev,
-    random_state=RANDOM_STATE
-)
-
-print("Fit:", X_fit.shape, y_fit.shape)
-print("Validation:", X_val.shape, y_val.shape)
-print("Test:", X_test.shape, y_test.shape)
-
-print("\nPositive class rates:")
-print("Fit:", round(y_fit.mean(), 4))
-print("Validation:", round(y_val.mean(), 4))
-print("Test:", round(y_test.mean(), 4))
+ARTIFACT_PATH = Path("online_shoppers_model.joblib")
+OUTPUT_DIR = Path("project_outputs")
+OUTPUT_DIR.mkdir(exist_ok=True)
 
 
-# =========================
-# 5. PREPROCESSING
-# =========================
+# ============================================================
+# FEATURE DEFINITIONS
+# ============================================================
 
-print("\n" + "=" * 60)
-print("5. PREPROCESSING")
-print("=" * 60)
-
-numerical_features = [
+NUMERIC_FEATURES = [
     "Administrative",
     "Administrative_Duration",
     "Informational",
@@ -216,587 +98,703 @@ numerical_features = [
     "BounceRates",
     "ExitRates",
     "PageValues",
-    "SpecialDay"
+    "SpecialDay",
 ]
 
-categorical_features = [
+# These columns are integer-coded identifiers, not measurements.
+# They must be encoded as categorical variables.
+CATEGORICAL_FEATURES = [
     "Month",
     "OperatingSystems",
     "Browser",
     "Region",
     "TrafficType",
-    "VisitorType"
+    "VisitorType",
 ]
 
-binary_features = ["Weekend"]
+BINARY_FEATURES = ["Weekend"]
 
-# Check that the expected columns exist.
-expected_features = (
-    numerical_features
-    + categorical_features
-    + binary_features
-)
-
-missing_columns = [
-    col for col in expected_features if col not in X.columns
+# Features that should not be used for a conservative real-time experiment
+# without confirming their timestamp semantics and availability.
+REAL_TIME_EXCLUDED_FEATURES = [
+    "PageValues",
+    "ExitRates",
+    "BounceRates",
 ]
 
-if missing_columns:
-    raise ValueError(f"Missing expected columns: {missing_columns}")
+
+# ============================================================
+# GENERAL HELPERS
+# ============================================================
+
+def section(title: str) -> None:
+    print("\n" + "=" * 72)
+    print(title)
+    print("=" * 72)
 
 
-def create_preprocessor():
-    """Create a fresh preprocessing transformer for each model."""
+def make_one_hot_encoder() -> OneHotEncoder:
+    """Handle sklearn versions before/after the sparse_output rename."""
+    try:
+        return OneHotEncoder(
+            drop="first",
+            handle_unknown="ignore",
+            sparse_output=True,
+        )
+    except TypeError:
+        return OneHotEncoder(
+            drop="first",
+            handle_unknown="ignore",
+            sparse=True,
+        )
+
+
+def get_feature_groups(
+    feature_names: list[str],
+    prediction_mode: str,
+) -> tuple[list[str], list[str], list[str]]:
+    if prediction_mode not in {"post_session", "real_time"}:
+        raise ValueError(
+            "PREDICTION_MODE must be 'post_session' or 'real_time'."
+        )
+
+    numeric = [
+        col for col in NUMERIC_FEATURES
+        if col in feature_names
+    ]
+    categorical = [
+        col for col in CATEGORICAL_FEATURES
+        if col in feature_names
+    ]
+    binary = [
+        col for col in BINARY_FEATURES
+        if col in feature_names
+    ]
+
+    if prediction_mode == "real_time":
+        numeric = [
+            col for col in numeric
+            if col not in REAL_TIME_EXCLUDED_FEATURES
+        ]
+
+    selected = numeric + categorical + binary
+    missing = [col for col in selected if col not in feature_names]
+    if missing:
+        raise ValueError(f"Missing columns: {missing}")
+
+    return numeric, categorical, binary
+
+
+def create_preprocessor(
+    numeric_features: list[str],
+    categorical_features: list[str],
+    binary_features: list[str],
+) -> ColumnTransformer:
+    """Create a fresh preprocessing pipeline for each estimator."""
+    transformers: list[tuple[str, Any, list[str]]] = []
+
+    if numeric_features:
+        transformers.append(
+            ("numeric", StandardScaler(), numeric_features)
+        )
+
+    if categorical_features:
+        transformers.append(
+            ("categorical", make_one_hot_encoder(), categorical_features)
+        )
+
+    if binary_features:
+        transformers.append(
+            ("binary", "passthrough", binary_features)
+        )
 
     return ColumnTransformer(
-        transformers=[
-            (
-                "num",
-                StandardScaler(),
-                numerical_features
-            ),
-            (
-                "cat",
-                OneHotEncoder(
-                    drop="first",
-                    handle_unknown="ignore"
-                ),
-                categorical_features
-            ),
-            (
-                "binary",
-                "passthrough",
-                binary_features
-            )
-        ],
-        remainder="drop"
+        transformers=transformers,
+        remainder="drop",
     )
 
 
-# =========================
-# 6. CROSS-VALIDATION SETUP
-# =========================
-
-cv = StratifiedKFold(
-    n_splits=5,
-    shuffle=True,
-    random_state=RANDOM_STATE
-)
-
-
-# =========================
-# 7. LOGISTIC REGRESSION
-# =========================
-
-print("\n" + "=" * 60)
-print("7. LOGISTIC REGRESSION + GRID SEARCH")
-print("=" * 60)
-
-logistic_pipeline = Pipeline(
-    steps=[
-        ("preprocessor", create_preprocessor()),
-        (
-            "classifier",
-            LogisticRegression(
-                max_iter=2000,
-                random_state=RANDOM_STATE
-            )
-        )
-    ]
-)
-
-logistic_param_grid = {
-    "classifier__C": [0.01, 0.1, 1, 10, 100],
-    "classifier__class_weight": [None, "balanced"]
-}
-
-logistic_search = GridSearchCV(
-    estimator=logistic_pipeline,
-    param_grid=logistic_param_grid,
-    scoring="average_precision",
-    cv=cv,
-    n_jobs=-1,
-    refit=True,
-    verbose=1
-)
-
-logistic_search.fit(X_fit, y_fit)
-
-best_logistic = logistic_search.best_estimator_
-
-print("\nBest Logistic Regression parameters:")
-print(logistic_search.best_params_)
-
-print(
-    "Best cross-validation Average Precision:",
-    round(logistic_search.best_score_, 4)
-)
-
-
-# =========================
-# 8. RANDOM FOREST
-# =========================
-#
-# Compare unweighted and balanced class-weight versions.
-# These are controlled experiments; all other parameters
-# are kept the same.
-# =========================
-
-print("\n" + "=" * 60)
-print("8. RANDOM FOREST CLASS-WEIGHT EXPERIMENT")
-print("=" * 60)
-
-forest_models = {}
-
-for class_weight in [None, "balanced"]:
-
-    model_name = f"Random Forest ({class_weight})"
-
-    forest_pipeline = Pipeline(
+def make_pipeline(
+    classifier: Any,
+    numeric_features: list[str],
+    categorical_features: list[str],
+    binary_features: list[str],
+) -> Pipeline:
+    return Pipeline(
         steps=[
-            ("preprocessor", create_preprocessor()),
             (
-                "classifier",
-                RandomForestClassifier(
-                    n_estimators=300,
-                    max_depth=None,
-                    min_samples_leaf=2,
-                    class_weight=class_weight,
-                    random_state=RANDOM_STATE,
-                    n_jobs=-1
-                )
-            )
+                "preprocessor",
+                create_preprocessor(
+                    numeric_features,
+                    categorical_features,
+                    binary_features,
+                ),
+            ),
+            ("classifier", classifier),
         ]
     )
 
-    forest_pipeline.fit(X_fit, y_fit)
 
-    forest_models[model_name] = forest_pipeline
+def evaluate_probabilities(
+    y_true: pd.Series | np.ndarray,
+    probabilities: np.ndarray,
+    threshold: float,
+) -> dict[str, float]:
+    predictions = (probabilities >= threshold).astype(int)
 
-    print(f"Fitted: {model_name}")
-
-
-# =========================
-# 9. GRADIENT BOOSTING
-# =========================
-#
-# sklearn's GradientBoostingClassifier does not have
-# a class_weight parameter. We use the standard version
-# here as another model family for comparison.
-# =========================
-
-print("\n" + "=" * 60)
-print("9. GRADIENT BOOSTING")
-print("=" * 60)
-
-boosting_pipeline = Pipeline(
-    steps=[
-        ("preprocessor", create_preprocessor()),
-        (
-            "classifier",
-            GradientBoostingClassifier(
-                n_estimators=150,
-                learning_rate=0.05,
-                max_depth=2,
-                random_state=RANDOM_STATE
-            )
-        )
-    ]
-)
-
-boosting_pipeline.fit(X_fit, y_fit)
-
-print("Gradient Boosting fitted.")
+    return {
+        "Average Precision": average_precision_score(
+            y_true, probabilities
+        ),
+        "ROC-AUC": roc_auc_score(y_true, probabilities),
+        "Brier Score": brier_score_loss(y_true, probabilities),
+        "Accuracy": accuracy_score(y_true, predictions),
+        "Precision": precision_score(
+            y_true, predictions, zero_division=0
+        ),
+        "Recall": recall_score(
+            y_true, predictions, zero_division=0
+        ),
+        "F1": f1_score(
+            y_true, predictions, zero_division=0
+        ),
+    }
 
 
-# =========================
-# 10. DUMMY BASELINE
-# =========================
-#
-# A simple prior-probability baseline helps establish
-# whether ML models are adding useful predictive value.
-# =========================
+def choose_f1_threshold(
+    y_true: pd.Series | np.ndarray,
+    probabilities: np.ndarray,
+) -> tuple[float, pd.DataFrame]:
+    """
+    Choose the threshold maximizing F1 from out-of-fold probabilities.
 
-dummy_pipeline = Pipeline(
-    steps=[
-        ("preprocessor", create_preprocessor()),
-        (
-            "classifier",
-            DummyClassifier(strategy="prior")
-        )
-    ]
-)
+    This is a data-driven operating-point choice, not a universal business
+    optimum. If false-positive and false-negative costs differ, choose a
+    threshold using those costs instead.
+    """
+    precision, recall, thresholds = precision_recall_curve(
+        y_true, probabilities
+    )
 
-dummy_pipeline.fit(X_fit, y_fit)
+    if len(thresholds) == 0:
+        raise ValueError("Could not calculate any decision thresholds.")
 
+    f1_values = (
+        2 * precision[:-1] * recall[:-1]
+        / (precision[:-1] + recall[:-1] + 1e-12)
+    )
 
-# =========================
-# 11. MODEL COMPARISON
-# =========================
+    best_index = int(np.nanargmax(f1_values))
+    threshold = float(thresholds[best_index])
 
-print("\n" + "=" * 60)
-print("11. MODEL COMPARISON ON VALIDATION DATA")
-print("=" * 60)
-
-models = {
-    "Dummy Baseline": dummy_pipeline,
-    "Logistic Regression": best_logistic,
-    **forest_models,
-    "Gradient Boosting": boosting_pipeline
-}
-
-comparison_rows = []
-
-for name, model in models.items():
-
-    val_predictions = model.predict(X_val)
-    val_probabilities = model.predict_proba(X_val)[:, 1]
-
-    comparison_rows.append(
+    table = pd.DataFrame(
         {
-            "Model": name,
-            "Average Precision": average_precision_score(
-                y_val, val_probabilities
-            ),
-            "ROC-AUC": roc_auc_score(
-                y_val, val_probabilities
-            ),
-            "Precision": precision_score(
-                y_val, val_predictions, zero_division=0
-            ),
-            "Recall": recall_score(
-                y_val, val_predictions, zero_division=0
-            ),
-            "F1": f1_score(
-                y_val, val_predictions, zero_division=0
-            ),
-            "Brier Score": brier_score_loss(
-                y_val, val_probabilities
-            )
+            "threshold": thresholds,
+            "precision": precision[:-1],
+            "recall": recall[:-1],
+            "f1": f1_values,
         }
     )
 
-comparison_df = pd.DataFrame(comparison_rows)
-
-comparison_df = comparison_df.sort_values(
-    by="Average Precision",
-    ascending=False
-).reset_index(drop=True)
-
-print(comparison_df.to_string(index=False))
+    return threshold, table
 
 
-# =========================
-# 12. SELECT BEST MODEL
-# =========================
-#
-# Selection criterion: validation Average Precision.
-# This is appropriate for an imbalanced binary target.
-# =========================
+# ============================================================
+# PREDICTION ARTIFACT — NO MODULE-LEVEL MODEL GLOBALS
+# ============================================================
 
-best_model_name = comparison_df.loc[0, "Model"]
-best_model = models[best_model_name]
+@dataclass
+class PurchasePredictor:
+    """
+    Holds the fitted estimator, decision threshold and input schema together.
 
-print("\nSelected model:", best_model_name)
+    Usage:
+        predictor = joblib.load("online_shoppers_model.joblib")
+        predictions = predictor.predict(new_dataframe)
+    """
+    estimator: Any
+    threshold: float
+    feature_names: list[str]
+    model_name: str
+    prediction_mode: str
+
+    def predict(self, new_data: pd.DataFrame) -> pd.DataFrame:
+        if not isinstance(new_data, pd.DataFrame):
+            raise TypeError("new_data must be a pandas DataFrame.")
+
+        missing = [
+            col for col in self.feature_names
+            if col not in new_data.columns
+        ]
+        if missing:
+            raise ValueError(f"Missing required features: {missing}")
+
+        # Ignore extra columns, but explicitly select and order training inputs.
+        ordered_data = new_data.loc[:, self.feature_names].copy()
+
+        probabilities = self.estimator.predict_proba(
+            ordered_data
+        )[:, 1]
+
+        predictions = (probabilities >= self.threshold).astype(int)
+
+        return pd.DataFrame(
+            {
+                "purchase_probability": probabilities,
+                "predicted_revenue": predictions,
+                "prediction_label": np.where(
+                    predictions == 1,
+                    "Purchaser",
+                    "Non-Purchaser",
+                ),
+            },
+            index=new_data.index,
+        )
 
 
-# =========================
-# 13. PROBABILITY CALIBRATION
-# =========================
-#
-# Fit sigmoid calibration using cross-validation on the
-# fitting set. Compare Brier scores on validation data.
-# The test set is not used here.
-# =========================
+# ============================================================
+# 1. LOAD DATA
+# ============================================================
 
-print("\n" + "=" * 60)
-print("13. PROBABILITY CALIBRATION")
-print("=" * 60)
+section("1. LOAD DATA")
 
-raw_val_probabilities = best_model.predict_proba(X_val)[:, 1]
+dataset = fetch_ucirepo(id=468)
+X_all = dataset.data.features.copy()
+y = dataset.data.targets.squeeze().astype(int).rename("Revenue")
 
-calibrated_model = CalibratedClassifierCV(
-    estimator=best_model,
-    method="sigmoid",
-    cv=cv
+print("Feature shape:", X_all.shape)
+print("Target shape:", y.shape)
+print("\nFirst five rows:")
+print(X_all.head())
+print("\nData types:")
+print(X_all.dtypes)
+print("\nMissing values:")
+print(X_all.isna().sum())
+print("\nTarget counts:")
+print(y.value_counts().sort_index())
+print("\nTarget proportions:")
+print((y.value_counts(normalize=True).sort_index() * 100).round(2))
+
+
+# ============================================================
+# 2. FEATURE SET / PREDICTION TIMING
+# ============================================================
+
+section("2. FEATURE SET AND PREDICTION TIMING")
+
+numeric_features, categorical_features, binary_features = (
+    get_feature_groups(list(X_all.columns), PREDICTION_MODE)
 )
 
-calibrated_model.fit(X_fit, y_fit)
-
-calibrated_val_probabilities = (
-    calibrated_model.predict_proba(X_val)[:, 1]
+selected_features = (
+    numeric_features + categorical_features + binary_features
 )
+X = X_all.loc[:, selected_features].copy()
 
-raw_brier = brier_score_loss(
-    y_val,
-    raw_val_probabilities
-)
+print("Prediction mode:", PREDICTION_MODE)
+print("Numeric features:", numeric_features)
+print("Categorical features:", categorical_features)
+print("Binary features:", binary_features)
+print("Selected feature count:", len(selected_features))
 
-calibrated_brier = brier_score_loss(
-    y_val,
-    calibrated_val_probabilities
-)
-
-print("Original Brier score:", round(raw_brier, 5))
-print("Calibrated Brier score:", round(calibrated_brier, 5))
-
-if calibrated_brier < raw_brier:
-    selected_model = calibrated_model
-    val_probabilities = calibrated_val_probabilities
-    calibration_used = True
-    print("Selected calibrated model.")
+if PREDICTION_MODE == "post_session":
+    print(
+        "\nWARNING: post_session mode assumes session-level aggregates "
+        "are available after the session. This is not a live mid-session "
+        "prediction setup."
+    )
 else:
-    selected_model = best_model
-    val_probabilities = raw_val_probabilities
-    calibration_used = False
-    print("Selected original model.")
+    print(
+        "\nWARNING: real_time mode excludes PageValues, ExitRates and "
+        "BounceRates, but every remaining feature still needs timestamp "
+        "and availability validation for the intended deployment moment."
+    )
 
-# Plot calibration curves for both versions.
-fraction_raw, mean_predicted_raw = calibration_curve(
-    y_val,
-    raw_val_probabilities,
-    n_bins=10,
-    strategy="uniform"
-)
 
-fraction_cal, mean_predicted_cal = calibration_curve(
-    y_val,
-    calibrated_val_probabilities,
-    n_bins=10,
-    strategy="uniform"
-)
+# ============================================================
+# 3. EDA
+# ============================================================
 
-plt.figure(figsize=(7, 6))
-plt.plot(
-    mean_predicted_raw,
-    fraction_raw,
-    marker="o",
-    label="Original"
-)
-plt.plot(
-    mean_predicted_cal,
-    fraction_cal,
-    marker="o",
-    label="Sigmoid calibrated"
-)
-plt.plot([0, 1], [0, 1], linestyle="--", label="Perfect calibration")
-plt.xlabel("Mean predicted probability")
-plt.ylabel("Observed positive fraction")
-plt.title("Calibration Curve")
-plt.legend()
+section("3. EXPLORATORY DATA ANALYSIS")
+
+print("\nNumerical summary:")
+print(X[numeric_features].describe().T)
+
+print("\nCategorical cardinality:")
+for col in categorical_features:
+    print(f"{col}: {X[col].nunique()} unique values")
+
+ax = y.value_counts().sort_index().plot(kind="bar")
+ax.set_title("Purchasers vs Non-Purchasers")
+ax.set_xlabel("Revenue (0 = No purchase, 1 = Purchase)")
+ax.set_ylabel("Number of sessions")
 plt.tight_layout()
+plt.savefig(OUTPUT_DIR / "target_distribution.png", dpi=150)
 plt.show()
 
+# Correlation only for genuine numeric measurements/counts/durations.
+# Integer-coded nominal IDs are deliberately excluded.
+numeric_corr = X[numeric_features].corr(method="spearman")
 
-# =========================
-# 14. THRESHOLD OPTIMISATION
-# =========================
-#
-# Choose threshold by maximum validation F1.
-# In a real business setting, choose a threshold based
-# on the relative costs of false positives and false negatives.
-# =========================
+print("\nSpearman correlations among numeric features:")
+print(numeric_corr.round(2))
 
-print("\n" + "=" * 60)
-print("14. THRESHOLD OPTIMISATION")
-print("=" * 60)
-
-precision_values, recall_values, thresholds = (
-    precision_recall_curve(y_val, val_probabilities)
+plt.figure(figsize=(11, 8))
+plt.imshow(numeric_corr, aspect="auto", vmin=-1, vmax=1)
+plt.colorbar(label="Spearman correlation")
+plt.xticks(
+    range(len(numeric_corr.columns)),
+    numeric_corr.columns,
+    rotation=90,
 )
+plt.yticks(
+    range(len(numeric_corr.columns)),
+    numeric_corr.columns,
+)
+plt.title("Numeric Feature Correlation (Spearman)")
+plt.tight_layout()
+plt.savefig(OUTPUT_DIR / "numeric_correlation.png", dpi=150)
+plt.show()
 
-f1_values = (
-    2 * precision_values[:-1] * recall_values[:-1]
-    / (
-        precision_values[:-1]
-        + recall_values[:-1]
-        + 1e-10
+# Target relationship for categorical features: purchase rate by category.
+for col in categorical_features:
+    category_summary = (
+        pd.DataFrame({col: X[col], "Revenue": y})
+        .groupby(col, observed=False)["Revenue"]
+        .agg(["mean", "count"])
+        .sort_values("mean", ascending=False)
     )
+    print(f"\nPurchase rate by {col}:")
+    print(category_summary)
+
+
+# ============================================================
+# 4. DEVELOPMENT / TEST SPLIT
+# ============================================================
+
+section("4. DEVELOPMENT / TEST SPLIT")
+
+X_dev, X_test, y_dev, y_test = train_test_split(
+    X,
+    y,
+    test_size=TEST_SIZE,
+    stratify=y,
+    random_state=RANDOM_STATE,
 )
 
-best_threshold_index = int(np.argmax(f1_values))
-best_threshold = float(thresholds[best_threshold_index])
+print("Development:", X_dev.shape)
+print("Final test:", X_test.shape)
+print("Development positive rate:", round(float(y_dev.mean()), 4))
+print("Test positive rate:", round(float(y_test.mean()), 4))
 
-print("Selected threshold:", round(best_threshold, 4))
-print(
-    "Validation precision:",
-    round(precision_values[best_threshold_index], 4)
-)
-print(
-    "Validation recall:",
-    round(recall_values[best_threshold_index], 4)
-)
-print(
-    "Validation F1:",
-    round(f1_values[best_threshold_index], 4)
+# The test set is not used for model selection, calibration, threshold
+# selection, feature importance, or any other tuning decision.
+
+
+# ============================================================
+# 5. CROSS-VALIDATION AND MODEL SEARCH
+# ============================================================
+
+section("5. FAIR CROSS-VALIDATED MODEL SEARCH")
+
+cv = StratifiedKFold(
+    n_splits=CV_SPLITS,
+    shuffle=True,
+    random_state=RANDOM_STATE,
 )
 
-# Plot threshold vs precision / recall / F1.
-plt.figure(figsize=(8, 5))
-plt.plot(thresholds, precision_values[:-1], label="Precision")
-plt.plot(thresholds, recall_values[:-1], label="Recall")
-plt.plot(thresholds, f1_values, label="F1")
+# All models are evaluated with the same CV folds and primary scoring metric.
+# Search grids are intentionally compact, not exhaustive.
+# Random Forest uses n_jobs=1 internally to avoid nested parallel oversubscription.
+
+model_specs: dict[str, tuple[Pipeline, dict[str, list[Any]]]] = {}
+
+# Logistic Regression
+lr_pipeline = make_pipeline(
+    LogisticRegression(
+        max_iter=3000,
+        random_state=RANDOM_STATE,
+        solver="liblinear",
+    ),
+    numeric_features,
+    categorical_features,
+    binary_features,
+)
+
+lr_grid = {
+    "classifier__C": [0.1, 1.0, 10.0],
+    "classifier__class_weight": [None, "balanced"],
+}
+
+model_specs["Logistic Regression"] = (lr_pipeline, lr_grid)
+
+# Random Forest
+rf_pipeline = make_pipeline(
+    RandomForestClassifier(
+        random_state=RANDOM_STATE,
+        n_jobs=1,
+    ),
+    numeric_features,
+    categorical_features,
+    binary_features,
+)
+
+rf_grid = {
+    "classifier__n_estimators": [200, 400],
+    "classifier__max_depth": [None, 15],
+    "classifier__min_samples_leaf": [1, 3],
+    "classifier__class_weight": [None, "balanced"],
+}
+
+model_specs["Random Forest"] = (rf_pipeline, rf_grid)
+
+# Gradient Boosting
+gb_pipeline = make_pipeline(
+    GradientBoostingClassifier(
+        random_state=RANDOM_STATE,
+    ),
+    numeric_features,
+    categorical_features,
+    binary_features,
+)
+
+gb_grid = {
+    "classifier__n_estimators": [100, 200],
+    "classifier__learning_rate": [0.03, 0.1],
+    "classifier__max_depth": [2, 3],
+    "classifier__min_samples_leaf": [2, 5],
+}
+
+model_specs["Gradient Boosting"] = (gb_pipeline, gb_grid)
+
+searches: dict[str, GridSearchCV] = {}
+search_rows: list[dict[str, Any]] = []
+
+for model_name, (pipeline, param_grid) in model_specs.items():
+    print(f"\nTuning {model_name}...")
+
+    search = GridSearchCV(
+        estimator=pipeline,
+        param_grid=param_grid,
+        scoring="average_precision",
+        cv=cv,
+        n_jobs=-1,
+        refit=True,
+        verbose=1,
+        return_train_score=True,
+    )
+
+    search.fit(X_dev, y_dev)
+    searches[model_name] = search
+
+    search_rows.append(
+        {
+            "Model": model_name,
+            "Best CV Average Precision": search.best_score_,
+            "Best Parameters": search.best_params_,
+        }
+    )
+
+    print("Best CV AP:", round(search.best_score_, 5))
+    print("Best parameters:", search.best_params_)
+
+search_summary = pd.DataFrame(search_rows).sort_values(
+    "Best CV Average Precision",
+    ascending=False,
+).reset_index(drop=True)
+
+print("\nCross-validated model search summary:")
+print(search_summary.to_string(index=False))
+
+best_model_name = str(search_summary.loc[0, "Model"])
+best_base_estimator = searches[best_model_name].best_estimator_
+
+print("\nSelected model family:", best_model_name)
+print(
+    "Selection criterion: highest cross-validated Average Precision "
+    "on development data."
+)
+
+
+# ============================================================
+# 6. DUMMY BASELINE
+# ============================================================
+
+section("6. DUMMY BASELINE")
+
+dummy_pipeline = make_pipeline(
+    DummyClassifier(strategy="prior"),
+    numeric_features,
+    categorical_features,
+    binary_features,
+)
+
+dummy_cv_scores = []
+for train_idx, valid_idx in cv.split(X_dev, y_dev):
+    fold_model = clone(dummy_pipeline)
+    fold_model.fit(X_dev.iloc[train_idx], y_dev.iloc[train_idx])
+    fold_probabilities = fold_model.predict_proba(
+        X_dev.iloc[valid_idx]
+    )[:, 1]
+    dummy_cv_scores.append(
+        average_precision_score(
+            y_dev.iloc[valid_idx],
+            fold_probabilities,
+        )
+    )
+
+print(
+    "Dummy baseline CV Average Precision:",
+    round(float(np.mean(dummy_cv_scores)), 5),
+)
+print(
+    "Positive-class prevalence (no-skill AP reference):",
+    round(float(y_dev.mean()), 5),
+)
+
+
+# ============================================================
+# 7. OUT-OF-FOLD CALIBRATED PROBABILITIES AND THRESHOLD
+# ============================================================
+
+section("7. OOF PROBABILITIES, CALIBRATION AND THRESHOLD")
+
+# Cross-fitted calibration:
+# For each outer fold, CalibratedClassifierCV trains fold-specific base
+# estimators and sigmoid calibrators using only that outer training fold.
+# cross_val_predict then predicts the held-out outer fold.
+#
+# This reduces the problem of selecting a threshold from predictions made
+# on data used to fit the corresponding estimator/calibrator.
+#
+# Note: the best hyperparameters were selected using CV on all X_dev.
+# Therefore these OOF scores are conditional on that selected configuration;
+# they are not a fully nested estimate of the entire model-selection process.
+# The final untouched test set remains the independent performance estimate.
+
+calibration_cv = StratifiedKFold(
+    n_splits=CV_SPLITS,
+    shuffle=True,
+    random_state=RANDOM_STATE + 1,
+)
+
+threshold_cv = StratifiedKFold(
+    n_splits=CV_SPLITS,
+    shuffle=True,
+    random_state=RANDOM_STATE + 2,
+)
+
+oof_calibrated_estimator = CalibratedClassifierCV(
+    estimator=clone(best_base_estimator),
+    method="sigmoid",
+    cv=calibration_cv,
+)
+
+oof_probabilities = cross_val_predict(
+    estimator=oof_calibrated_estimator,
+    X=X_dev,
+    y=y_dev,
+    cv=threshold_cv,
+    method="predict_proba",
+    n_jobs=-1,
+)[:, 1]
+
+oof_brier = brier_score_loss(y_dev, oof_probabilities)
+oof_ap = average_precision_score(y_dev, oof_probabilities)
+
+best_threshold, threshold_table = choose_f1_threshold(
+    y_dev,
+    oof_probabilities,
+)
+
+oof_metrics_at_threshold = evaluate_probabilities(
+    y_dev,
+    oof_probabilities,
+    best_threshold,
+)
+
+print("OOF Average Precision:", round(oof_ap, 5))
+print("OOF Brier score:", round(oof_brier, 5))
+print("Selected threshold:", round(best_threshold, 5))
+print("\nOOF metrics at selected threshold:")
+for metric, value in oof_metrics_at_threshold.items():
+    print(f"{metric}: {value:.5f}")
+
+threshold_table.to_csv(
+    OUTPUT_DIR / "oof_threshold_analysis.csv",
+    index=False,
+)
+
+plt.figure(figsize=(9, 5))
+plt.plot(
+    threshold_table["threshold"],
+    threshold_table["precision"],
+    label="Precision",
+)
+plt.plot(
+    threshold_table["threshold"],
+    threshold_table["recall"],
+    label="Recall",
+)
+plt.plot(
+    threshold_table["threshold"],
+    threshold_table["f1"],
+    label="F1",
+)
 plt.axvline(
     best_threshold,
     linestyle="--",
-    label=f"Selected threshold = {best_threshold:.3f}"
+    label=f"Selected threshold = {best_threshold:.3f}",
 )
 plt.xlabel("Decision threshold")
 plt.ylabel("Score")
-plt.title("Threshold Analysis on Validation Data")
+plt.title("Threshold Selection from Out-of-Fold Predictions")
 plt.legend()
 plt.tight_layout()
+plt.savefig(OUTPUT_DIR / "oof_threshold_curves.png", dpi=150)
 plt.show()
 
 
-# =========================
-# 15. PERMUTATION FEATURE IMPORTANCE
-# =========================
+# ============================================================
+# 8. REFIT FINAL CALIBRATED MODEL ON ALL DEVELOPMENT DATA
+# ============================================================
 
-print("\n" + "=" * 60)
-print("15. PERMUTATION FEATURE IMPORTANCE")
-print("=" * 60)
+section("8. REFIT FINAL MODEL ON ALL DEVELOPMENT DATA")
 
-permutation_result = permutation_importance(
-    estimator=selected_model,
-    X=X_val,
-    y=y_val,
-    scoring="average_precision",
-    n_repeats=10,
-    random_state=RANDOM_STATE,
-    n_jobs=-1
+# This final calibrated estimator is trained using all 80% development data.
+# The held-out test set remains untouched.
+final_estimator = CalibratedClassifierCV(
+    estimator=clone(best_base_estimator),
+    method="sigmoid",
+    cv=calibration_cv,
 )
 
-importance_df = pd.DataFrame(
-    {
-        "feature": X_val.columns,
-        "importance_mean": permutation_result.importances_mean,
-        "importance_std": permutation_result.importances_std
-    }
+final_estimator.fit(X_dev, y_dev)
+
+print("Final estimator fitted on all development rows:", len(X_dev))
+
+
+# ============================================================
+# 9. FINAL TEST EVALUATION — USE TEST SET ONCE
+# ============================================================
+
+section("9. FINAL TEST EVALUATION")
+
+test_probabilities = final_estimator.predict_proba(X_test)[:, 1]
+test_predictions = (test_probabilities >= best_threshold).astype(int)
+
+test_metrics = evaluate_probabilities(
+    y_test,
+    test_probabilities,
+    best_threshold,
 )
-
-importance_df = importance_df.sort_values(
-    by="importance_mean",
-    ascending=False
-).reset_index(drop=True)
-
-print(importance_df.to_string(index=False))
-
-plt.figure(figsize=(9, 7))
-plt.barh(
-    importance_df["feature"],
-    importance_df["importance_mean"],
-    xerr=importance_df["importance_std"]
-)
-plt.gca().invert_yaxis()
-plt.xlabel("Decrease in Average Precision")
-plt.title("Permutation Feature Importance")
-plt.tight_layout()
-plt.show()
-
-
-# =========================
-# 16. ERROR ANALYSIS ON VALIDATION DATA
-# =========================
-
-print("\n" + "=" * 60)
-print("16. VALIDATION ERROR ANALYSIS")
-print("=" * 60)
-
-val_predictions = (
-    val_probabilities >= best_threshold
-).astype(int)
-
-error_df = X_val.copy()
-
-error_df["actual"] = y_val
-error_df["predicted"] = val_predictions
-error_df["purchase_probability"] = val_probabilities
-
-error_df["error_type"] = np.select(
-    [
-        (error_df["actual"] == 1) &
-        (error_df["predicted"] == 0),
-
-        (error_df["actual"] == 0) &
-        (error_df["predicted"] == 1)
-    ],
-    [
-        "False Negative",
-        "False Positive"
-    ],
-    default="Correct"
-)
-
-print("\nError counts:")
-print(error_df["error_type"].value_counts())
-
-false_positives = error_df[
-    error_df["error_type"] == "False Positive"
-]
-
-false_negatives = error_df[
-    error_df["error_type"] == "False Negative"
-]
-
-print("\nFalse positives (first 10):")
-print(false_positives.head(10))
-
-print("\nFalse negatives (first 10):")
-print(false_negatives.head(10))
-
-print("\nAverage predicted probability by error type:")
-print(
-    error_df.groupby("error_type")[
-        "purchase_probability"
-    ].mean()
-)
-
-
-# =========================
-# 17. FINAL TEST EVALUATION
-# =========================
-#
-# This is the first and only use of the held-out test set
-# for final performance reporting.
-# =========================
-
-print("\n" + "=" * 60)
-print("17. FINAL TEST EVALUATION")
-print("=" * 60)
-
-test_probabilities = selected_model.predict_proba(X_test)[:, 1]
-
-test_predictions = (
-    test_probabilities >= best_threshold
-).astype(int)
-
-test_results = {
-    "Accuracy": accuracy_score(y_test, test_predictions),
-    "Precision": precision_score(
-        y_test, test_predictions, zero_division=0
-    ),
-    "Recall": recall_score(
-        y_test, test_predictions, zero_division=0
-    ),
-    "F1": f1_score(
-        y_test, test_predictions, zero_division=0
-    ),
-    "ROC-AUC": roc_auc_score(y_test, test_probabilities),
-    "Average Precision": average_precision_score(
-        y_test, test_probabilities
-    ),
-    "Brier Score": brier_score_loss(
-        y_test, test_probabilities
-    )
-}
 
 print("\nFinal test metrics:")
-for metric, value in test_results.items():
-    print(f"{metric}: {value:.4f}")
+for metric, value in test_metrics.items():
+    print(f"{metric}: {value:.5f}")
 
-print("\nConfusion matrix:")
 test_cm = confusion_matrix(y_test, test_predictions)
+print("\nConfusion matrix:")
 print(test_cm)
 
 print("\nClassification report:")
@@ -805,21 +803,25 @@ print(
         y_test,
         test_predictions,
         target_names=["Non-Purchaser", "Purchaser"],
-        zero_division=0
+        zero_division=0,
     )
 )
 
+print(
+    "\nTest-set positive prevalence:",
+    round(float(y_test.mean()), 5),
+)
+print(
+    "Interpretation: test metrics estimate generalisation for the "
+    f"'{PREDICTION_MODE}' feature set and this random split."
+)
 
-# =========================
-# 18. FINAL TEST VISUALISATIONS
-# =========================
-
-# Confusion matrix
+# Confusion matrix plot
 plt.figure(figsize=(6, 5))
 plt.imshow(test_cm)
 plt.title("Final Test Confusion Matrix")
-plt.xlabel("Predicted label")
-plt.ylabel("Actual label")
+plt.xlabel("Predicted")
+plt.ylabel("Actual")
 plt.xticks([0, 1], ["Non-Purchaser", "Purchaser"])
 plt.yticks([0, 1], ["Non-Purchaser", "Purchaser"])
 
@@ -830,18 +832,18 @@ for row in range(2):
             row,
             str(test_cm[row, col]),
             ha="center",
-            va="center"
+            va="center",
         )
 
 plt.colorbar()
 plt.tight_layout()
+plt.savefig(OUTPUT_DIR / "test_confusion_matrix.png", dpi=150)
 plt.show()
 
-
-# Precision-Recall curve
+# Precision-recall curve
 test_precision, test_recall, _ = precision_recall_curve(
     y_test,
-    test_probabilities
+    test_probabilities,
 )
 
 plt.figure(figsize=(7, 5))
@@ -850,133 +852,224 @@ plt.xlabel("Recall")
 plt.ylabel("Precision")
 plt.title("Final Test Precision-Recall Curve")
 plt.tight_layout()
+plt.savefig(OUTPUT_DIR / "test_precision_recall_curve.png", dpi=150)
 plt.show()
 
-
 # ROC curve
-test_fpr, test_tpr, _ = roc_curve(
-    y_test,
-    test_probabilities
-)
+test_fpr, test_tpr, _ = roc_curve(y_test, test_probabilities)
 
 plt.figure(figsize=(7, 5))
-plt.plot(test_fpr, test_tpr, label="Selected model")
+plt.plot(test_fpr, test_tpr, label="Selected calibrated model")
 plt.plot([0, 1], [0, 1], linestyle="--", label="Random baseline")
 plt.xlabel("False Positive Rate")
 plt.ylabel("True Positive Rate")
 plt.title("Final Test ROC Curve")
 plt.legend()
 plt.tight_layout()
+plt.savefig(OUTPUT_DIR / "test_roc_curve.png", dpi=150)
+plt.show()
+
+# Calibration curve on test data: diagnostic only, no further model changes.
+fraction_positive, mean_predicted = calibration_curve(
+    y_test,
+    test_probabilities,
+    n_bins=10,
+    strategy="quantile",
+)
+
+plt.figure(figsize=(7, 6))
+plt.plot(
+    mean_predicted,
+    fraction_positive,
+    marker="o",
+    label="Final model",
+)
+plt.plot([0, 1], [0, 1], linestyle="--", label="Perfect calibration")
+plt.xlabel("Mean predicted probability")
+plt.ylabel("Observed positive fraction")
+plt.title("Final Test Calibration Curve")
+plt.legend()
+plt.tight_layout()
+plt.savefig(OUTPUT_DIR / "test_calibration_curve.png", dpi=150)
 plt.show()
 
 
-# =========================
-# 19. SAVE MODEL ARTIFACT
-# =========================
+# ============================================================
+# 10. PERMUTATION FEATURE IMPORTANCE
+# ============================================================
 
-print("\n" + "=" * 60)
-print("19. SAVING MODEL")
-print("=" * 60)
+section("10. PERMUTATION FEATURE IMPORTANCE")
 
-model_artifact = {
-    "model": selected_model,
-    "threshold": best_threshold,
+# Test data is reserved for final evaluation. Do NOT use it for feature
+# importance because that would turn the test set into another tuning set.
+# Calculate importance on development data using the final estimator.
+# This is descriptive model reliance, not causal effect.
+permutation_result = permutation_importance(
+    estimator=final_estimator,
+    X=X_dev,
+    y=y_dev,
+    scoring="average_precision",
+    n_repeats=10,
+    random_state=RANDOM_STATE,
+    n_jobs=-1,
+)
+
+importance_df = pd.DataFrame(
+    {
+        "feature": X_dev.columns,
+        "importance_mean": permutation_result.importances_mean,
+        "importance_std": permutation_result.importances_std,
+    }
+).sort_values(
+    "importance_mean",
+    ascending=False,
+).reset_index(drop=True)
+
+print(importance_df.to_string(index=False))
+importance_df.to_csv(
+    OUTPUT_DIR / "permutation_feature_importance.csv",
+    index=False,
+)
+
+plt.figure(figsize=(9, 7))
+plt.barh(
+    importance_df["feature"],
+    importance_df["importance_mean"],
+    xerr=importance_df["importance_std"],
+)
+plt.gca().invert_yaxis()
+plt.xlabel("Decrease in Average Precision")
+plt.title("Permutation Feature Importance on Development Data")
+plt.tight_layout()
+plt.savefig(OUTPUT_DIR / "permutation_feature_importance.png", dpi=150)
+plt.show()
+
+print(
+    "\nReminder: permutation importance measures how much this fitted model "
+    "relies on a feature under this evaluation setup. It does not establish "
+    "causation, and correlated features can mask one another."
+)
+
+
+# ============================================================
+# 11. VALIDATION-LIKE ERROR INSPECTION ON OOF PREDICTIONS
+# ============================================================
+
+section("11. OOF ERROR ANALYSIS")
+
+# OOF predictions allow inspection without reusing the final test set.
+oof_predictions = (oof_probabilities >= best_threshold).astype(int)
+
+oof_error_df = X_dev.copy()
+oof_error_df["actual"] = y_dev
+oof_error_df["predicted"] = oof_predictions
+oof_error_df["purchase_probability"] = oof_probabilities
+
+oof_error_df["error_type"] = np.select(
+    [
+        (oof_error_df["actual"] == 1)
+        & (oof_error_df["predicted"] == 0),
+        (oof_error_df["actual"] == 0)
+        & (oof_error_df["predicted"] == 1),
+    ],
+    ["False Negative", "False Positive"],
+    default="Correct",
+)
+
+print("OOF error counts:")
+print(oof_error_df["error_type"].value_counts())
+
+print("\nFalse positives (first 10):")
+print(
+    oof_error_df[
+        oof_error_df["error_type"] == "False Positive"
+    ].head(10)
+)
+
+print("\nFalse negatives (first 10):")
+print(
+    oof_error_df[
+        oof_error_df["error_type"] == "False Negative"
+    ].head(10)
+)
+
+oof_error_df.to_csv(
+    OUTPUT_DIR / "oof_error_analysis.csv",
+    index=False,
+)
+
+
+# ============================================================
+# 12. SAVE FINAL MODEL ARTIFACT
+# ============================================================
+
+section("12. SAVE FINAL MODEL ARTIFACT")
+
+predictor = PurchasePredictor(
+    estimator=final_estimator,
+    threshold=best_threshold,
+    feature_names=list(X.columns),
+    model_name=best_model_name,
+    prediction_mode=PREDICTION_MODE,
+)
+
+artifact_metadata = {
     "model_name": best_model_name,
-    "calibration_used": calibration_used,
+    "threshold": best_threshold,
+    "prediction_mode": PREDICTION_MODE,
     "feature_names": list(X.columns),
-    "test_metrics": test_results
+    "test_metrics": test_metrics,
+    "random_state": RANDOM_STATE,
+    "dataset": "UCI Online Shoppers Purchasing Intention (ID 468)",
 }
 
 joblib.dump(
-    model_artifact,
-    "online_shoppers_model.joblib"
+    {
+        "predictor": predictor,
+        "metadata": artifact_metadata,
+    },
+    ARTIFACT_PATH,
 )
 
-print("Model saved as online_shoppers_model.joblib")
+print("Saved:", ARTIFACT_PATH.resolve())
 
 
-# =========================
-# 20. LOAD MODEL AND PREDICT
-# =========================
+# ============================================================
+# 13. LOAD AND TEST INFERENCE ARTIFACT
+# ============================================================
 
-print("\n" + "=" * 60)
-print("20. LOAD MODEL AND MAKE A SAMPLE PREDICTION")
-print("=" * 60)
+section("13. LOAD AND TEST INFERENCE ARTIFACT")
 
-loaded_artifact = joblib.load(
-    "online_shoppers_model.joblib"
-)
+loaded_bundle = joblib.load(ARTIFACT_PATH)
+loaded_predictor: PurchasePredictor = loaded_bundle["predictor"]
 
-loaded_model = loaded_artifact["model"]
-loaded_threshold = loaded_artifact["threshold"]
-required_features = loaded_artifact["feature_names"]
+sample = X_test.iloc[[0]]
+sample_result = loaded_predictor.predict(sample)
 
-
-def predict_purchase(new_data):
-    """
-    Predict purchase probability and binary purchase decision.
-
-    new_data must be a pandas DataFrame containing the same
-    raw input columns used during training.
-    """
-
-    if not isinstance(new_data, pd.DataFrame):
-        raise TypeError("new_data must be a pandas DataFrame.")
-
-    missing = [
-        col for col in required_features
-        if col not in new_data.columns
-    ]
-
-    extra = [
-        col for col in new_data.columns
-        if col not in required_features
-    ]
-
-    if missing:
-        raise ValueError(f"Missing required features: {missing}")
-
-    if extra:
-        raise ValueError(f"Unexpected features: {extra}")
-
-    # Preserve the exact feature order used during training.
-    new_data = new_data[required_features]
-
-    probabilities = loaded_model.predict_proba(new_data)[:, 1]
-
-    predictions = (
-        probabilities >= loaded_threshold
-    ).astype(int)
-
-    return pd.DataFrame(
-        {
-            "purchase_probability": probabilities,
-            "predicted_revenue": predictions,
-            "prediction_label": np.where(
-                predictions == 1,
-                "Purchaser",
-                "Non-Purchaser"
-            )
-        },
-        index=new_data.index
-    )
+print("Model:", loaded_predictor.model_name)
+print("Mode:", loaded_predictor.prediction_mode)
+print("Threshold:", loaded_predictor.threshold)
+print("\nSample input prediction:")
+print(sample_result)
 
 
-# Demonstration using one held-out test row.
-sample_customer = X_test.iloc[[0]]
+# ============================================================
+# 14. PROJECT SUMMARY
+# ============================================================
 
-sample_prediction = predict_purchase(sample_customer)
+section("14. PROJECT SUMMARY")
 
-print("\nSample prediction:")
-print(sample_prediction)
-
-# final
-print("\n" + "=" * 60)
-print("PROJECT PIPELINE COMPLETED")
-print("=" * 60)
+print("Prediction mode:", PREDICTION_MODE)
 print("Selected model:", best_model_name)
-print("Selected threshold:", round(best_threshold, 4))
-print("Final test Average Precision:",
-      round(test_results["Average Precision"], 4))
-print("Final test F1:",
-      round(test_results["F1"], 4))
+print("Selected threshold:", round(best_threshold, 5))
+print("Development rows used for final fit:", len(X_dev))
+print("Final test rows:", len(X_test))
+print("\nFinal test metrics:")
+for metric, value in test_metrics.items():
+    print(f"{metric}: {value:.5f}")
+
+print("\nOutput files:")
+print("-", ARTIFACT_PATH)
+for path in sorted(OUTPUT_DIR.glob("*")):
+    print("-", path)
+
